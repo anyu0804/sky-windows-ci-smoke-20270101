@@ -1,0 +1,40 @@
+name: Isolated Windows smoke
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  smoke:
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - name: Fetch public synthetic harness (no token)
+        shell: pwsh
+        run: |
+          git init .
+          git fetch --depth=1 https://github.com/$env:GITHUB_REPOSITORY.git $env:GITHUB_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git checkout --detach FETCH_HEAD
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Unexpected harness hash' }
+      - name: Fetch fixed public source
+        shell: pwsh
+        run: |
+          git init candidate
+          git -C candidate fetch --depth=1 https://github.com/KawaseDev/sky-computer-use-rs.git a899eb91eebeef3b419eb2a42c74c612417f52ec
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C candidate checkout --detach FETCH_HEAD
+          if ((git -C candidate rev-parse HEAD) -ne 'a899eb91eebeef3b419eb2a42c74c612417f52ec') { throw 'Unexpected source hash' }
+      - name: Cargo tests and build
+        shell: pwsh
+        working-directory: candidate
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          rustc --version
+          cargo test --locked -p sky-protocol -p sky-windows -p sky-core -p cua-core -p node-repl -p cua-repl
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked -p sky-windows -p node-repl -p cua-repl
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Synthetic desktop and MCP smoke
+        shell: pwsh
+        run: python probe.py candidate/target/debug
+
