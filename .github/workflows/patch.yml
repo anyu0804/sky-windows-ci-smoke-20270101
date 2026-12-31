@@ -11,6 +11,8 @@ jobs:
         shell: pwsh
         run: |
           git init .
+          git config core.autocrlf false
+          git config core.eol lf
           git fetch --depth=1 https://github.com/$env:GITHUB_REPOSITORY.git $env:GITHUB_SHA
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           git checkout --detach FETCH_HEAD
@@ -47,3 +49,4 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked -p sky-protocol -p sky-windows -p sky-core -p cua-core -p node-repl -p cua-repl
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
