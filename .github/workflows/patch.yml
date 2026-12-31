@@ -1,0 +1,49 @@
+name: Win32 fail-closed regression
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  regression:
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - name: Checkout public test harness and pinned source
+        shell: pwsh
+        run: |
+          git init .
+          git fetch --depth=1 https://github.com/$env:GITHUB_REPOSITORY.git $env:GITHUB_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git checkout --detach FETCH_HEAD
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Unexpected harness hash' }
+          git init candidate
+          git -C candidate fetch --depth=1 https://github.com/KawaseDev/sky-computer-use-rs.git a899eb91eebeef3b419eb2a42c74c612417f52ec
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C candidate checkout --detach FETCH_HEAD
+          if ((git -C candidate rev-parse HEAD) -ne 'a899eb91eebeef3b419eb2a42c74c612417f52ec') { throw 'Unexpected source hash' }
+          if ((Get-FileHash win32-fail-closed.patch).Hash.ToLower() -ne '50e65c5165932a506ebd1e06586119a8182f25020047bbc1cc332c0ac49491d6') { throw 'Unexpected patch hash' }
+      - name: Establish failing regressions on original backend
+        shell: pwsh
+        working-directory: candidate
+        run: |
+          git apply --include=crates/sky-windows/src/tests.rs ../win32-fail-closed.patch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $PSNativeCommandUseErrorActionPreference = $false
+          $result = cargo test --locked -p sky-windows --lib win32_ 2>&1
+          $code = $LASTEXITCODE
+          $result | ForEach-Object { Write-Output $_ }
+          if ($code -eq 0 -or ($result -join "`n") -notmatch '0 passed; 2 failed') { throw 'Expected both regression tests to fail, not a compile/setup error' }
+          Write-Output 'BASELINE_RED_BOTH_CONFIRMED'
+          git restore -- crates/sky-windows/src/tests.rs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Apply fail-closed patch and run Windows unit tests
+        shell: pwsh
+        working-directory: candidate
+        run: |
+          git apply --check ../win32-fail-closed.patch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git apply ../win32-fail-closed.patch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git diff --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p sky-protocol -p sky-windows -p sky-core -p cua-core -p node-repl -p cua-repl
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
