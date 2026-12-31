@@ -1,0 +1,39 @@
+name: Isolated Windows network observation
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  smoke:
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - name: Fetch public synthetic harness (no token)
+        shell: pwsh
+        run: |
+          git init .
+          git fetch --depth=1 https://github.com/$env:GITHUB_REPOSITORY.git $env:GITHUB_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git checkout --detach FETCH_HEAD
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Unexpected harness hash' }
+      - name: Fetch fixed public source
+        shell: pwsh
+        run: |
+          git init candidate
+          git -C candidate fetch --depth=1 https://github.com/KawaseDev/sky-computer-use-rs.git a899eb91eebeef3b419eb2a42c74c612417f52ec
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C candidate checkout --detach FETCH_HEAD
+          if ((git -C candidate rev-parse HEAD) -ne 'a899eb91eebeef3b419eb2a42c74c612417f52ec') { throw 'Unexpected source hash' }
+      - name: Build fixed candidate
+        shell: pwsh
+        working-directory: candidate
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          rustc --version
+          cargo build --locked -p sky-windows -p node-repl -p cua-repl
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Observe candidate processes in disposable runner
+        shell: pwsh
+        run: ./network-observe.ps1
+
+
