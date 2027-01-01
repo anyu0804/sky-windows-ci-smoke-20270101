@@ -114,3 +114,23 @@ jobs:
         shell: pwsh
         run: |
           if ('${{ steps.native_baseline.outcome }}' -ne 'success') { throw 'Native baseline was not independently verified' }
+      - name: Hash the exact tested patched package
+        working-directory: candidate/artifacts/patched
+        shell: pwsh
+        run: |
+          $root = (Get-Location).Path
+          $lines = @(Get-ChildItem -LiteralPath $root -File -Recurse | Sort-Object FullName | ForEach-Object {
+            $rel = [IO.Path]::GetRelativePath($root,$_.FullName).Replace('\','/')
+            "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $rel"
+          })
+          [IO.File]::WriteAllLines((Join-Path $root 'SHA256SUMS.txt'),$lines,[Text.UTF8Encoding]::new($false))
+          Get-FileHash -LiteralPath SHA256SUMS.txt -Algorithm SHA256 | Format-List
+          Get-ChildItem -LiteralPath $root -File | ForEach-Object { "{0} {1} {2}" -f $_.Name,$_.Length,(Get-FileHash $_.FullName -Algorithm SHA256).Hash }
+      - name: Retain patched package only after native verification
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hcu-win-x64-close-wait-activate-verified
+          path: candidate/artifacts/patched/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 3
