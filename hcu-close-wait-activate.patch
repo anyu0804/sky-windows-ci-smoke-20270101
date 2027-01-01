@@ -1,0 +1,175 @@
+diff --git a/computer-use/internal/core/ax_batch.go b/computer-use/internal/core/ax_batch.go
+index 3578b01..a3cced6 100644
+--- a/computer-use/internal/core/ax_batch.go
++++ b/computer-use/internal/core/ax_batch.go
+@@ -285,7 +285,18 @@ func (s *Service) axBatchRun(
+ 			s.rebindAfterWindowWait(context, action.wait, waitResult)
+ 			waitEntry["window_ref"] = context.WindowRef
+ 			trace.recordWindow(index, context.WindowRef)
+-			if index < len(actions)-1 && actions[index+1].actionType != "wait" {
++			// A completed close and negative window wait can end the old
++			// segment. The next explicit activation has its own preflighted
++			// context and still validates the destination before input.
++			// Never use this exception for implicit input or an unrelated
++			// wait that leaves the old handle listed.
++			leavesClosedSegment := index > 0 && index+1 < len(actions) &&
++				actions[index-1].actionType == "close" &&
++				action.wait.window != "" && action.wait.gone &&
++				waitResult.StructuredContent["batch_window_unlisted"] == true &&
++				actions[index+1].actionType == "activate" &&
++				contexts[index+1].WindowHandle != context.WindowHandle
++			if index < len(actions)-1 && actions[index+1].actionType != "wait" && !leavesClosedSegment {
+ 				if stopped, changed := s.axBatchContinuityStop(context, actions, index, actionEvidence, obs); changed {
+ 					return stopped
+ 				}
+diff --git a/computer-use/internal/core/ax_batch_activation_test.go b/computer-use/internal/core/ax_batch_activation_test.go
+index 3a4f5fb..87aa3e1 100644
+--- a/computer-use/internal/core/ax_batch_activation_test.go
++++ b/computer-use/internal/core/ax_batch_activation_test.go
+@@ -20,6 +20,9 @@ type axActivationBackend struct {
+ 	transitionAfterInput string
+ 	activationModal      *reportWindow
+ 	inputModal           *reportWindow
++	closeKeepsWindow     bool
++	closeInventoryIssue  bool
++	closed               bool
+ }
+ 
+ func (backend *axActivationBackend) snapshot(handle string) *ProviderSnapshot {
+@@ -66,7 +69,11 @@ func (backend *axActivationBackend) ObserveApps(ProviderObserveAppsRequest) (Pro
+ 			ProcessGeneration: owner.ProcessGeneration, Active: window.active, InputTarget: true,
+ 		})
+ 	}
+-	return ProviderAccessibilityResult{OK: true, Apps: apps}, nil
++	result := ProviderAccessibilityResult{OK: true, Apps: apps}
++	if backend.closed && backend.closeInventoryIssue {
++		result.InventoryIssues = []ProviderInventoryIssue{{App: "Editor", Reason: "inventory unavailable"}}
++	}
++	return result, nil
+ }
+ 
+ func (backend *axActivationBackend) Observe(request ProviderObserveRequest) (ProviderAccessibilityResult, error) {
+@@ -125,6 +132,19 @@ func (backend *axActivationBackend) ActOnWindow(request ProviderWindowActionRequ
+ 			Mutation: &ProviderMutationFacts{},
+ 		}, nil
+ 	}
++	if request.Action == "close" {
++		backend.closed = true
++		if !backend.closeKeepsWindow {
++			backend.windows = slices.DeleteFunc(backend.windows, func(window reportWindow) bool {
++				return window.handle == handle
++			})
++		}
++		return ProviderWindowResult{
++			OK: true, Snapshot: &ProviderSnapshot{WindowAbsent: true, ClosedWindowHandle: handle},
++			Mutation:       &ProviderMutationFacts{InputEventsEmitted: true, DesktopStateMutated: true},
++			ActionEvidence: &ProviderActionEvidence{InputEmitted: true, Route: "native_window_command"},
++		}, nil
++	}
+ 	if request.Action != "activate" {
+ 		return ProviderWindowResult{}, fmt.Errorf("unexpected window action %q", request.Action)
+ 	}
+@@ -540,3 +560,74 @@ func TestAXBatchActivationFinalWaitDoesNotInventWindowLifecycle(t *testing.T) {
+ 	}
+ 	axActivationEvidence(t, result, first.window, second.window)
+ }
++
++func TestAXBatchCloseWaitThenActivate(t *testing.T) {
++	for _, crossApp := range []bool{false, true} {
++		t.Run(fmt.Sprintf("cross_app_%t", crossApp), func(t *testing.T) {
++			service, backend, first, second := axActivationService(t, crossApp)
++			result := service.callTool(contract.PublicToolAX, map[string]any{
++				"mode": "act", "observe": "tree", "actions": []any{
++					map[string]any{"type": "close", "ref": first.window},
++					map[string]any{"type": "wait", "window": "Report", "gone": true, "timeout_ms": 1.0},
++					map[string]any{"type": "activate", "ref": second.window},
++					map[string]any{"type": "click", "ref": second.button},
++				},
++			})
++			if result.IsError {
++				t.Fatalf("close/wait/explicit activation rejected: %s", ResultText(result))
++			}
++			want := []string{"close@" + reportMainHandle, "activate@" + reportOtherHandle, "click@" + reportOtherHandle}
++			if !slices.Equal(backend.deliveries, want) {
++				t.Fatalf("deliveries = %v, want %v", backend.deliveries, want)
++			}
++			axActivationEvidence(t, result, first.window, first.window, second.window, second.window)
++		})
++	}
++}
++
++func TestAXBatchCloseWaitActivationGuards(t *testing.T) {
++	for _, scenario := range []struct {
++		name                                                      string
++		waitTitle                                                 string
++		keepOld, incomplete, failActivation, implicit, sameTarget bool
++	}{
++		{name: "old_handle_still_listed", waitTitle: "Unrelated", keepOld: true},
++		{name: "incomplete_inventory", waitTitle: "Report", incomplete: true},
++		{name: "wait_timeout", waitTitle: "Notes"},
++		{name: "implicit_input", waitTitle: "Report", implicit: true},
++		{name: "activation_of_closed_window", waitTitle: "Report", sameTarget: true},
++		{name: "activation_failed", waitTitle: "Report", failActivation: true},
++	} {
++		t.Run(scenario.name, func(t *testing.T) {
++			service, backend, first, second := axActivationService(t, true)
++			backend.closeKeepsWindow = scenario.keepOld
++			backend.closeInventoryIssue = scenario.incomplete
++			if scenario.failActivation {
++				backend.failActivate = reportOtherHandle
++			}
++			next := map[string]any{"type": "activate", "ref": second.window}
++			if scenario.implicit {
++				next = map[string]any{"type": "keypress", "keys": []any{"ENTER"}}
++			} else if scenario.sameTarget {
++				next = map[string]any{"type": "activate", "ref": first.window}
++			}
++			actions := []any{
++				map[string]any{"type": "close", "ref": first.window},
++				map[string]any{"type": "wait", "window": scenario.waitTitle, "gone": true, "timeout_ms": 1.0},
++				next,
++				map[string]any{"type": "keypress", "keys": []any{"ENTER"}},
++			}
++			result := service.callTool(contract.PublicToolAX, map[string]any{"mode": "act", "observe": "tree", "actions": actions})
++			if !result.IsError {
++				t.Fatalf("unsafe continuation accepted: %s", ResultText(result))
++			}
++			want := []string{"close@" + reportMainHandle}
++			if scenario.failActivation {
++				want = append(want, "activate@"+reportOtherHandle)
++			}
++			if !slices.Equal(backend.deliveries, want) {
++				t.Fatalf("deliveries = %v, want %v", backend.deliveries, want)
++			}
++		})
++	}
++}
+diff --git a/computer-use/internal/core/ax_wait_poll.go b/computer-use/internal/core/ax_wait_poll.go
+index 327c407..66a4e1d 100644
+--- a/computer-use/internal/core/ax_wait_poll.go
++++ b/computer-use/internal/core/ax_wait_poll.go
+@@ -3,6 +3,7 @@ package core
+ import (
+ 	"fmt"
+ 	"github.com/microsoft/Hybrid-Computer-Use/computer-use/internal/contract"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -73,6 +74,16 @@ func (s *Service) waitForDesktopWindow(context *AXBatchContext, wait *axWait) To
+ 			if len(matched) == 1 {
+ 				result.StructuredContent["wait_window_ref"] = matched[0].ref
+ 			}
++			// A successful negative title wait used a complete inventory.
++			// Record whether the batch's old handle was also unlisted, so an
++			// explicit activation can leave a closed segment without treating
++			// a title match alone as proof of exact-window closure.
++			if wait.gone && context != nil && context.WindowHandle != "" {
++				result.StructuredContent["batch_window_unlisted"] = !slices.ContainsFunc(
++					inventory.windows, func(window axDesktopWindow) bool {
++						return window.handle == context.WindowHandle
++					})
++			}
+ 			return result
+ 		}
+ 		if !time.Now().Before(deadline) {

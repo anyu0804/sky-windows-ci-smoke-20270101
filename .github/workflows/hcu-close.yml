@@ -1,0 +1,93 @@
+name: HCU close wait explicit activation regression
+on:
+  push:
+    branches: [hcu-close-wait-regression-20270101]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - name: Fetch fixed source and public test harness
+        shell: pwsh
+        run: |
+          git init .
+          git fetch --depth=1 https://github.com/$env:GITHUB_REPOSITORY.git $env:GITHUB_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git checkout --detach FETCH_HEAD
+          git init candidate
+          git -C candidate fetch --depth=1 https://github.com/microsoft/Hybrid-Computer-Use.git 3dce91a97018837ea4bf5522924e6851ec2cb4a0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C candidate checkout --detach FETCH_HEAD
+          if ((git -C candidate rev-parse HEAD) -ne '3dce91a97018837ea4bf5522924e6851ec2cb4a0') { throw 'Unexpected source hash' }
+          git -C candidate apply ../hcu-close-wait-regression.patch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: candidate/computer-use/go.mod
+          cache: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Baseline regression must fail at the old window guard
+        working-directory: candidate/computer-use
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Continue'
+          go test ./internal/core -run '^TestAXBatchCloseWaitThenActivate$' -count=1 -v 2>&1 | Tee-Object -FilePath ../../red.log
+          $code = $LASTEXITCODE
+          $log = Get-Content ../../red.log -Raw
+          if ($code -eq 0 -or $log -notmatch 'batch_window_changed: step 2/4 completed' -or $log -notmatch 'FAIL: TestAXBatchCloseWaitThenActivate/cross_app_false' -or $log -notmatch 'FAIL: TestAXBatchCloseWaitThenActivate/cross_app_true') { throw 'Baseline regression mismatch' }
+      - name: Build original native Windows package
+        working-directory: candidate
+        shell: pwsh
+        run: |
+          python -m pip install --no-input Pillow==11.3.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./computer-use/native/windows/build.ps1 -OutputDirectory "$PWD/artifacts/original"
+      - name: Native baseline fixture, verify failure before activation
+        id: native_baseline
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          python hcu-close-probe.py candidate/artifacts/original/computer-use.exe baseline | Tee-Object -FilePath baseline-native.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Select-String -Quiet -LiteralPath baseline-native.txt -Pattern 'CLOSE_SWITCH_BASELINE_VERIFIED')) { throw 'Interactive baseline not verified' }
+      - name: Apply exact candidate patch
+        shell: pwsh
+        run: |
+          git -C candidate restore computer-use/internal/core/ax_batch_activation_test.go
+          git -C candidate apply ../hcu-close-wait-activate.patch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C candidate diff --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Candidate Go core and contract regression on Windows
+        working-directory: candidate/computer-use
+        shell: pwsh
+        run: |
+          go test ./internal/core -run '^TestAXBatchCloseWait' -count=1 -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go vet ./...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go test ./internal/core ./internal/contract -count=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build patched native Windows package
+        working-directory: candidate
+        shell: pwsh
+        run: |
+          ./computer-use/native/windows/build.ps1 -OutputDirectory "$PWD/artifacts/patched"
+      - name: Native patched fixture, verify exact focus and click
+        shell: pwsh
+        run: |
+          python hcu-close-probe.py candidate/artifacts/patched/computer-use.exe patched | Tee-Object -FilePath patched-native.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Select-String -Quiet -LiteralPath patched-native.txt -Pattern 'CLOSE_SWITCH_PATCH_VERIFIED')) { throw 'Interactive candidate not verified' }
+      - name: Require actual native baseline verification
+        if: always()
+        shell: pwsh
+        run: |
+          if ('${{ steps.native_baseline.outcome }}' -ne 'success') { throw 'Native baseline was not independently verified' }
