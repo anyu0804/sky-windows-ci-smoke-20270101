@@ -62,4 +62,30 @@ jobs:
         run: python scripts/smoke-mcp.py artifacts/windows/computer-use.exe
       - name: Independent native synthetic desktop and WFP network test
         shell: pwsh
-        run: ./hcu-network.ps1
+        run: |
+          ./hcu-network.ps1 | Tee-Object -FilePath hcu-observation.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $report = Get-Content hcu-observation.txt -Raw
+          foreach($expected in @('GUI_INPUT_VERIFIED','MCP_EXIT 0','PROBE_EXIT 0','PERSISTENCE_NEW_ENTRY_COUNT Run 0','PERSISTENCE_NEW_ENTRY_COUNT Tasks 0','PERSISTENCE_NEW_ENTRY_COUNT Services 0','HCU_REMAINING_PROCESS_COUNT 0')) {
+            if (!$report.Contains($expected)) { throw "Required delivery gate missing: $expected" }
+          }
+          if ($report -notmatch 'WFP_EVENTS control=[1-9][0-9]* candidate=0\b') { throw 'WFP gate not passed' }
+      - name: Hash exact verified package
+        working-directory: candidate/artifacts/windows
+        shell: pwsh
+        run: |
+          $root = (Get-Location).Path
+          $lines = @(Get-ChildItem -LiteralPath $root -File -Recurse | Sort-Object FullName | ForEach-Object {
+            $rel = [IO.Path]::GetRelativePath($root,$_.FullName).Replace('\','/')
+            "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $rel"
+          })
+          [IO.File]::WriteAllLines((Join-Path $root 'SHA256SUMS.txt'),$lines,[Text.UTF8Encoding]::new($false))
+          Get-FileHash -LiteralPath SHA256SUMS.txt -Algorithm SHA256
+      - name: Retain package after full validation
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hcu-win-x64-3dce91a-verified
+          path: candidate/artifacts/windows/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 3
