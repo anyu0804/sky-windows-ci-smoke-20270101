@@ -42,6 +42,7 @@ jobs:
           $code = $LASTEXITCODE
           $log = Get-Content ../../red.log -Raw
           if ($code -eq 0 -or $log -notmatch 'batch_window_changed: step 2/4 completed' -or $log -notmatch 'FAIL: TestAXBatchCloseWaitThenActivate/cross_app_false' -or $log -notmatch 'FAIL: TestAXBatchCloseWaitThenActivate/cross_app_true') { throw 'Baseline regression mismatch' }
+          exit 0
       - name: Build original native Windows package
         working-directory: candidate
         shell: pwsh
