@@ -1,0 +1,65 @@
+name: HCU fixed Windows isolation
+on:
+  push:
+    branches: [hcu-isolation-20270101]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  hcu:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - name: Fetch public harness and fixed Microsoft source without credentials
+        shell: pwsh
+        run: |
+          git init .
+          git fetch --depth=1 https://github.com/$env:GITHUB_REPOSITORY.git $env:GITHUB_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git checkout --detach FETCH_HEAD
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Unexpected harness hash' }
+          git init candidate
+          git -C candidate fetch --depth=1 https://github.com/microsoft/Hybrid-Computer-Use.git 3dce91a97018837ea4bf5522924e6851ec2cb4a0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C candidate checkout --detach FETCH_HEAD
+          if ((git -C candidate rev-parse HEAD) -ne '3dce91a97018837ea4bf5522924e6851ec2cb4a0') { throw 'Unexpected source hash' }
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: candidate/computer-use/go.mod
+          cache: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install harness-only image decoder and check build tools
+        shell: pwsh
+        run: |
+          python -m pip install --no-input Pillow==11.3.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go version
+          dotnet --version
+          Get-Command clang,llvm-dlltool,lld-link | Select-Object Name,Source
+      - name: Run upstream Windows protocol and policy suites
+        working-directory: candidate
+        shell: pwsh
+        run: |
+          dotnet run --project computer-use/native/windows/ComputerUse.Windows.Provider.Tests -- computer-use/testdata/provider-wire
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach($name in @('VisibilityRead','PointerEnvelope','DesktopStillness','GuiDesktop')) {
+            dotnet run --project "computer-use/native/windows/ComputerUse.Windows.$name.Tests"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Build package from pinned upstream
+        working-directory: candidate
+        shell: pwsh
+        run: |
+          ./computer-use/native/windows/build.ps1 -OutputDirectory "$PWD/artifacts/windows"
+          Get-ChildItem artifacts/windows -File | ForEach-Object { "{0} {1} {2}" -f $_.Name,$_.Length,(Get-FileHash $_.FullName -Algorithm SHA256).Hash }
+      - name: Run upstream stdio smoke
+        working-directory: candidate
+        shell: pwsh
+        run: python scripts/smoke-mcp.py artifacts/windows/computer-use.exe
+      - name: Independent native synthetic desktop and WFP network test
+        shell: pwsh
+        run: ./hcu-network.ps1
