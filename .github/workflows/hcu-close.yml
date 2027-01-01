@@ -43,6 +43,76 @@ jobs:
           $log = Get-Content ../../red.log -Raw
           if ($code -eq 0 -or $log -notmatch 'batch_window_changed: step 2/4 completed' -or $log -notmatch 'FAIL: TestAXBatchCloseWaitThenActivate/cross_app_false' -or $log -notmatch 'FAIL: TestAXBatchCloseWaitThenActivate/cross_app_true') { throw 'Baseline regression mismatch' }
           exit 0
+      - name: Check the two existing Windows-only full-suite failures on original
+        working-directory: candidate/computer-use
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Continue'
+          go test ./internal/core -run '^(TestGUIActionSamplesMatchSchema|TestSpillFailureFallsBackToInlineText)        working-directory: candidate
+        shell: pwsh
+        run: |
+          python -m pip install --no-input Pillow==11.3.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./computer-use/native/windows/build.ps1 -OutputDirectory "$PWD/artifacts/original"
+      - name: Native baseline fixture, verify failure before activation
+        id: native_baseline
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          python hcu-close-probe.py candidate/artifacts/original/computer-use.exe baseline | Tee-Object -FilePath baseline-native.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Select-String -Quiet -LiteralPath baseline-native.txt -Pattern 'CLOSE_SWITCH_BASELINE_VERIFIED')) { throw 'Interactive baseline not verified' }
+      - name: Apply exact candidate patch
+        shell: pwsh
+        run: |
+          git -C candidate restore computer-use/internal/core/ax_batch_activation_test.go
+          git -C candidate apply ../hcu-close-wait-activate.patch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C candidate diff --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Candidate Go core and contract regression on Windows
+        working-directory: candidate/computer-use
+        shell: pwsh
+        run: |
+          go test ./internal/core -run '^TestAXBatchCloseWait' -count=1 -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go vet ./...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $ErrorActionPreference='Continue'
+          go test ./internal/core ./internal/contract -count=1 2>&1 | Tee-Object -FilePath ../../green-full.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $log = Get-Content ../../green-full.log -Raw
+            $failed = @([regex]::Matches($log,'(?m)^--- FAIL: (\w+)') | ForEach-Object {$_.Groups[1].Value} | Sort-Object -Unique)
+            if ($failed.Count -ne 2 -or $failed -notcontains 'TestGUIActionSamplesMatchSchema' -or $failed -notcontains 'TestSpillFailureFallsBackToInlineText' -or $log -notmatch 'gui_action_samples.json is stale' -or $log -notmatch 'a failed spill should fall back to inline text') { throw 'Candidate introduced new full-suite failures or changed signatures' }
+            if (!(Select-String -Quiet -LiteralPath ../../unrelated-baseline.log -Pattern 'TestGUIActionSamplesMatchSchema') -or !(Select-String -Quiet -LiteralPath ../../unrelated-baseline.log -Pattern 'TestSpillFailureFallsBackToInlineText')) { throw 'Missing baseline evidence' }
+            Write-Host 'CANDIDATE_FULL_SUITE_MATCHES_KNOWN_BASELINE_FAILURES'
+          }
+          exit 0
+      - name: Build patched native Windows package
+        working-directory: candidate
+        shell: pwsh
+        run: |
+          ./computer-use/native/windows/build.ps1 -OutputDirectory "$PWD/artifacts/patched"
+      - name: Native patched fixture, verify exact focus and click
+        shell: pwsh
+        run: |
+          python hcu-close-probe.py candidate/artifacts/patched/computer-use.exe patched | Tee-Object -FilePath patched-native.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Select-String -Quiet -LiteralPath patched-native.txt -Pattern 'CLOSE_SWITCH_PATCH_VERIFIED')) { throw 'Interactive candidate not verified' }
+      - name: Require actual native baseline verification
+        if: always()
+        shell: pwsh
+        run: |
+          if ('${{ steps.native_baseline.outcome }}' -ne 'success') { throw 'Native baseline was not independently verified' }
+ -count=1 -v 2>&1 | Tee-Object -FilePath ../../unrelated-baseline.log
+          $code = $LASTEXITCODE
+          $log = Get-Content ../../unrelated-baseline.log -Raw
+          $failed = @([regex]::Matches($log,'(?m)^--- FAIL: (\w+)') | ForEach-Object {$_.Groups[1].Value} | Sort-Object -Unique)
+          if ($code -eq 0 -or $failed.Count -ne 2 -or $failed -notcontains 'TestGUIActionSamplesMatchSchema' -or $failed -notcontains 'TestSpillFailureFallsBackToInlineText') { throw 'Baseline does not reproduce both unrelated test failures' }
+          if ($log -notmatch 'gui_action_samples.json is stale' -or $log -notmatch 'a failed spill should fall back to inline text') { throw 'Baseline failure signatures differ' }
+          Write-Host 'UNRELATED_BASELINE_FAILURES_VERIFIED'
+          exit 0
       - name: Build original native Windows package
         working-directory: candidate
         shell: pwsh
